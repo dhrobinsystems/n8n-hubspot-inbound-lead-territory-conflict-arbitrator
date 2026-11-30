@@ -32,6 +32,8 @@ Inbound lead routing often breaks down when multiple revenue motions overlap on 
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Flow Diagram
 
 ```text
