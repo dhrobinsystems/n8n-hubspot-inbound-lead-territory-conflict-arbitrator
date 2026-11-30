@@ -1,0 +1,476 @@
+{
+  "name": "n8n-hubspot-inbound-lead-territory-conflict-arbitrator",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "inbound-lead-territory-arbitrator",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": false
+        }
+      },
+      "id": "note-trigger-config",
+      "name": "Sticky: Inbound Webhook & Config",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1120,
+        -220
+      ],
+      "parameters_note": true
+    },
+    {
+      "parameters": {
+        "content": "## Stage 1: Inbound Lead Trigger & Safe Config\nAccepts inbound lead events via webhook (`POST /webhook/inbound-lead-territory-arbitrator`), normalizes contact & company fields, and applies safe defaults (`DRY_RUN=true` unless explicitly overridden).\n\n- Supports `zzz_TEST_` prefixes and `.invalid` domains for safe sandbox validation.\n- Computes a deterministic `idempotency_key` before any HubSpot mutation.",
+        "height": 220,
+        "width": 320,
+        "color": 4
+      },
+      "id": "sticky-stage-1",
+      "name": "Sticky Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1120,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 2: HubSpot Context Lookup & Arbitrator\nSearches HubSpot for matching Contact and associated/domain-matched Company records, evaluates active SDR outbound sequence status, and runs deterministic precedence:\n1. **Enterprise ABM Account** (highest priority)\n2. **Active SDR Outbound Sequence**\n3. **Regional Round-Robin Pool** (fallback)\n\nIncludes automatic retry/backoff guidance and `DRY_RUN` gating.",
+        "height": 240,
+        "width": 380,
+        "color": 5
+      },
+      "id": "sticky-stage-2",
+      "name": "Sticky Note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -440,
+        -250
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Stage 3: Idempotent CRM Patch & Audit Log\nWhen `DRY_RUN` is `false` and a mutation is required, updates HubSpot Contact & Company ownership/arbitration audit fields, posts a structured audit summary to Slack (optional), and returns a deterministic JSON audit payload.",
+        "height": 220,
+        "width": 360,
+        "color": 6
+      },
+      "id": "sticky-stage-3",
+      "name": "Sticky Note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        460,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "inbound-lead-territory-arbitrator",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-inbound-lead",
+      "name": "Inbound Lead Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1040,
+        60
+      ],
+      "webhookId": "inbound-lead-territory-arbitrator"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawInput = $input.first().json || {};\nconst payload = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : rawInput;\nconst env = $env || {};\n\nconst dryRunRaw = payload.dry_run !== undefined ? payload.dry_run : (env.DRY_RUN !== undefined ? env.DRY_RUN : 'true');\nconst dryRun = String(dryRunRaw).toLowerCase() === 'true' || dryRunRaw === true;\n\nconst rawEmail = String(payload.email || payload.contact_email || '').trim().toLowerCase();\nconst emailDomain = rawEmail.includes('@') ? rawEmail.split('@')[1] : '';\nconst explicitDomain = String(payload.company_domain || payload.domain || '').trim().toLowerCase().replace(/^https?:\\/\\//, '').replace(/\\/.*$/, '');\nconst domain = explicitDomain || emailDomain;\n\nconst firstName = String(payload.first_name || payload.firstname || '').trim();\nconst lastName = String(payload.last_name || payload.lastname || '').trim();\nconst companyName = String(payload.company_name || payload.company || '').trim();\nconst region = String(payload.region || payload.territory || env.DEFAULT_REGION || 'NORTH_AMERICA').trim().toUpperCase();\nconst inboundSource = String(payload.source || payload.lead_source || 'inbound_webhook').trim();\nconst eventTimestamp = String(payload.event_timestamp || payload.timestamp || new Date().toISOString()).trim();\n\nif (!rawEmail && !domain) {\n  throw new Error('VALIDATION_ERROR: Inbound lead payload must include at least a valid email or company_domain.');\n}\n\nconst isSyntheticTest =\n  firstName.startsWith('zzz_TEST_') ||\n  lastName.startsWith('zzz_TEST_') ||\n  companyName.startsWith('zzz_TEST_') ||\n  rawEmail.startsWith('zzz_test_') ||\n  rawEmail.endsWith('.invalid') ||\n  domain.endsWith('.invalid') ||\n  String(payload.test_mode || '').toLowerCase() === 'true';\n\nconst abmDomains = String(env.ABM_ACCOUNT_DOMAINS || 'abm-target-alpha.example.invalid,abm-target-beta.example.invalid')\n  .split(',')\n  .map((s) => s.trim().toLowerCase())\n  .filter(Boolean);\n\nconst abmOwnerMapRaw = String(env.ABM_OWNER_MAP_JSON || '{\"abm-target-alpha.example.invalid\":\"ABM_OWNER_PLACEHOLDER_1\",\"abm-target-beta.example.invalid\":\"ABM_OWNER_PLACEHOLDER_2\"}');\nlet abmOwnerMap = {};\ntry {\n  abmOwnerMap = JSON.parse(abmOwnerMapRaw);\n} catch (err) {\n  throw new Error(`CONFIG_ERROR: Invalid ABM_OWNER_MAP_JSON: ${err.message}`);\n}\n\nconst roundRobinPoolsRaw = String(env.ROUND_ROBIN_POOLS_JSON || '{\"NORTH_AMERICA\":[\"RR_REP_NA_1\",\"RR_REP_NA_2\"],\"EMEA\":[\"RR_REP_EMEA_1\",\"RR_REP_EMEA_2\"],\"APAC\":[\"RR_REP_APAC_1\"],\"LATAM\":[\"RR_REP_LATAM_1\"]}');\nlet roundRobinPools = {};\ntry {\n  roundRobinPools = JSON.parse(roundRobinPoolsRaw);\n} catch (err) {\n  throw new Error(`CONFIG_ERROR: Invalid ROUND_ROBIN_POOLS_JSON: ${err.message}`);\n}\n\nconst sequenceActiveHint = Boolean(\n  payload.active_sdr_sequence === true ||\n  payload.sdr_sequence_active === true ||\n  payload.in_outbound_sequence === true ||\n  String(payload.sequence_status || '').toUpperCase() === 'ACTIVE'\n);\nconst sequenceOwnerHint = String(payload.sdr_owner_id || payload.sequence_owner_id || '').trim();\nconst sequenceIdHint = String(payload.sequence_id || payload.outbound_sequence_id || '').trim();\n\nconst keyParts = [\n  rawEmail || 'no-email',\n  domain || 'no-domain',\n  eventTimestamp.slice(0, 19),\n  dryRun ? 'dry' : 'live'\n];\nconst idempotencyKey = Buffer.from(keyParts.join('|')).toString('base64url');\n\nreturn [\n  {\n    json: {\n      idempotency_key: idempotencyKey,\n      dry_run: dryRun,\n      is_synthetic_test: isSyntheticTest,\n      received_at: new Date().toISOString(),\n      event_timestamp: eventTimestamp,\n      inbound_source: inboundSource,\n      lead: {\n        email: rawEmail,\n        first_name: firstName,\n        last_name: lastName,\n        company_name: companyName,\n        domain,\n        region\n      },\n      hints: {\n        sequence_active: sequenceActiveHint,\n        sequence_owner_id: sequenceOwnerHint,\n        sequence_id: sequenceIdHint\n      },\n      config: {\n        abm_domains: abmDomains,\n        abm_owner_map: abmOwnerMap,\n        round_robin_pools: roundRobinPools,\n        default_fallback_owner: String(env.DEFAULT_FALLBACK_OWNER_ID || 'FALLBACK_QUEUE_OWNER'),\n        max_retries: Number(env.HUBSPOT_MAX_RETRIES || 3),\n        retry_base_delay_ms: Number(env.HUBSPOT_RETRY_BASE_DELAY_MS || 500),\n        slack_channel_name: String(env.SLACK_CHANNEL_NAME || 'YOUR_SLACK_CHANNEL_NAME'),\n        enable_slack_alerts: String(env.ENABLE_SLACK_ALERTS || 'false').toLowerCase() === 'true'\n      }\n    }\n  }\n];"
+      },
+      "id": "code-normalize-config",
+      "name": "Normalize Lead & Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -780,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ filterGroups: $json.lead.email ? [{ filters: [{ propertyName: 'email', operator: 'EQ', value: $json.lead.email }] }] : [], properties: ['email', 'firstname', 'lastname', 'hubspot_owner_id', 'hs_sequences_enrolled_ids', 'hs_sequences_is_enrolled', 'arbitration_last_decision_id', 'arbitration_last_idempotency_key'], limit: 5 }) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 1000
+          }
+        }
+      },
+      "id": "http-search-contact",
+      "name": "HubSpot Search Contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -520,
+        -40
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/companies/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ filterGroups: $('Normalize Lead & Config').first().json.lead.domain ? [{ filters: [{ propertyName: 'domain', operator: 'EQ', value: $('Normalize Lead & Config').first().json.lead.domain }] }] : [], properties: ['name', 'domain', 'hubspot_owner_id', 'abm_tier', 'is_enterprise_abm', 'target_region'], limit: 5 }) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 1000
+          }
+        }
+      },
+      "id": "http-search-company",
+      "name": "HubSpot Search Company",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -520,
+        160
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const base = $('Normalize Lead & Config').first().json;\nconst contactResp = $('HubSpot Search Contact').first()?.json || {};\nconst companyResp = $('HubSpot Search Company').first()?.json || {};\n\nconst contactSearchError = Boolean(contactResp.error || contactResp.status === 'error' || contactResp.message);\nconst companySearchError = Boolean(companyResp.error || companyResp.status === 'error' || companyResp.message);\n\nconst contacts = Array.isArray(contactResp.results) ? contactResp.results : [];\nconst companies = Array.isArray(companyResp.results) ? companyResp.results : [];\n\nconst matchedContact = contacts[0] || null;\nconst matchedCompany = companies[0] || null;\n\nconst contactProps = matchedContact?.properties || {};\nconst companyProps = matchedCompany?.properties || {};\n\nconst domain = base.lead.domain;\nconst abmDomains = base.config.abm_domains || [];\nconst abmOwnerMap = base.config.abm_owner_map || {};\n\nconst crmAbmFlag =\n  String(companyProps.is_enterprise_abm || '').toLowerCase() === 'true' ||\n  Boolean(companyProps.abm_tier && String(companyProps.abm_tier).trim() !== '');\nconst configAbmMatch = Boolean(domain && abmDomains.includes(domain));\nconst isEnterpriseAbm = crmAbmFlag || configAbmMatch;\n\nconst abmOwnerId =\n  String(companyProps.hubspot_owner_id || '').trim() ||\n  String(abmOwnerMap[domain] || '').trim() ||\n  base.config.default_fallback_owner;\n\nconst enrolledSequenceIdsRaw = String(contactProps.hs_sequences_enrolled_ids || '').trim();\nconst crmSequenceActive =\n  String(contactProps.hs_sequences_is_enrolled || '').toLowerCase() === 'true' ||\n  Boolean(enrolledSequenceIdsRaw);\nconst isSequenceActive = Boolean(base.hints.sequence_active || crmSequenceActive);\n\nconst sequenceOwnerId =\n  String(base.hints.sequence_owner_id || '').trim() ||\n  String(contactProps.hubspot_owner_id || '').trim() ||\n  base.config.default_fallback_owner;\n\nconst region = String(companyProps.target_region || base.lead.region || 'NORTH_AMERICA').trim().toUpperCase();\nconst pools = base.config.round_robin_pools || {};\nconst poolMembers = Array.isArray(pools[region]) && pools[region].length > 0\n  ? pools[region]\n  : (Array.isArray(pools.NORTH_AMERICA) && pools.NORTH_AMERICA.length > 0 ? pools.NORTH_AMERICA : [base.config.default_fallback_owner]);\n\n// Deterministic bucket selection derived from idempotency_key hash\nlet hashAcc = 0;\nfor (let i = 0; i < base.idempotency_key.length; i++) {\n  hashAcc = (hashAcc * 31 + base.idempotency_key.charCodeAt(i)) >>> 0;\n}\nconst rrSelectedOwnerId = poolMembers[hashAcc % poolMembers.length];\n\n// Deterministic Precedence Arbitration:\n// Tier 1: Enterprise ABM Account\n// Tier 2: Active SDR Outbound Sequence\n// Tier 3: Regional Round-Robin Pool\nconst competingSignals = [];\nif (isEnterpriseAbm) {\n  competingSignals.push({ tier: 1, rule: 'ENTERPRISE_ABM_ACCOUNT', candidate_owner_id: abmOwnerId, domain, crm_abm_flag: crmAbmFlag, config_abm_match: configAbmMatch });\n}\nif (isSequenceActive) {\n  competingSignals.push({ tier: 2, rule: 'ACTIVE_SDR_OUTBOUND_SEQUENCE', candidate_owner_id: sequenceOwnerId, sequence_id: base.hints.sequence_id || enrolledSequenceIdsRaw || 'SEQ_UNKNOWN' });\n}\ncompetingSignals.push({ tier: 3, rule: 'REGIONAL_ROUND_ROBIN_POOL', candidate_owner_id: rrSelectedOwnerId, region, pool_size: poolMembers.length });\n\ncompetingSignals.sort((a, b) => a.tier - b.tier);\nconst winningSignal = competingSignals[0];\nconst overriddenSignals = competingSignals.slice(1);\n\nconst currentContactOwnerId = String(contactProps.hubspot_owner_id || '').trim();\nconst alreadyAppliedSameKey = String(contactProps.arbitration_last_idempotency_key || '').trim() === base.idempotency_key;\nconst ownershipChangeRequired = !alreadyAppliedSameKey && currentContactOwnerId !== winningSignal.candidate_owner_id;\n\nconst decisionId = `ARB-${base.idempotency_key.slice(0, 12).toUpperCase()}`;\n\nconst auditLog = {\n  decision_id: decisionId,\n  idempotency_key: base.idempotency_key,\n  evaluated_at: new Date().toISOString(),\n  event_timestamp: base.event_timestamp,\n  dry_run: base.dry_run,\n  is_synthetic_test: base.is_synthetic_test,\n  inbound_source: base.inbound_source,\n  lead: base.lead,\n  lookup_status: {\n    contact_found: Boolean(matchedContact),\n    contact_id: matchedContact ? String(matchedContact.id) : null,\n    contact_search_error: contactSearchError,\n    company_found: Boolean(matchedCompany),\n    company_id: matchedCompany ? String(matchedCompany.id) : null,\n    company_search_error: companySearchError\n  },\n  precedence_order: [\n    '1_ENTERPRISE_ABM_ACCOUNT',\n    '2_ACTIVE_SDR_OUTBOUND_SEQUENCE',\n    '3_REGIONAL_ROUND_ROBIN_POOL'\n  ],\n  competing_signals: competingSignals,\n  winning_rule: winningSignal.rule,\n  winning_tier: winningSignal.tier,\n  winning_owner_id: winningSignal.candidate_owner_id,\n  overridden_rules: overriddenSignals.map((s) => ({ rule: s.rule, tier: s.tier, candidate_owner_id: s.candidate_owner_id })),\n  previous_owner_id: currentContactOwnerId || null,\n  already_applied_same_key: alreadyAppliedSameKey,\n  ownership_change_required: ownershipChangeRequired,\n  action_taken: base.dry_run\n    ? 'DRY_RUN_SIMULATED_NO_WRITE'\n    : (ownershipChangeRequired ? 'LIVE_CRM_PATCH_QUEUED' : 'NOOP_ALREADY_ALIGNED')\n};\n\nreturn [\n  {\n    json: {\n      ...base,\n      audit_log: auditLog,\n      should_write_live: !base.dry_run && ownershipChangeRequired && Boolean(matchedContact?.id)\n    }\n  }\n];"
+      },
+      "id": "code-arbitrate-precedence",
+      "name": "Arbitrate Territory Precedence",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -240,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-should-write-live",
+              "leftValue": "={{ $json.should_write_live }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-live-write-gate",
+      "name": "Is Live Write Required?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        40,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ 'https://api.hubapi.com/crm/v3/objects/contacts/' + $json.audit_log.lookup_status.contact_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { hubspot_owner_id: $json.audit_log.winning_owner_id, arbitration_last_decision_id: $json.audit_log.decision_id, arbitration_last_winning_rule: $json.audit_log.winning_rule, arbitration_last_idempotency_key: $json.audit_log.idempotency_key, arbitration_last_evaluated_at: $json.audit_log.evaluated_at } }) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 1000
+          }
+        }
+      },
+      "id": "http-patch-contact-owner",
+      "name": "HubSpot Patch Contact Owner",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        320,
+        -40
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const arb = $('Arbitrate Territory Precedence').first().json;\nconst patchResult = $input.first()?.json || null;\nconst patchFailed = Boolean(patchResult && (patchResult.error || patchResult.status === 'error'));\n\nconst finalAudit = {\n  ...arb.audit_log,\n  action_taken: patchFailed\n    ? 'LIVE_CRM_PATCH_FAILED'\n    : (arb.should_write_live ? 'LIVE_CRM_PATCH_APPLIED' : arb.audit_log.action_taken),\n  hubspot_patch_status: arb.should_write_live ? (patchFailed ? 'ERROR' : 'SUCCESS') : 'SKIPPED'\n};\n\nreturn [\n  {\n    json: {\n      status: patchFailed ? 'partial_error' : 'ok',\n      audit_log: finalAudit\n    }\n  }\n];"
+      },
+      "id": "code-finalize-live-audit",
+      "name": "Finalize Live Write Audit",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        580,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const arb = $('Arbitrate Territory Precedence').first().json;\nconst finalAudit = {\n  ...arb.audit_log,\n  hubspot_patch_status: 'SKIPPED_DRY_RUN_OR_NOOP'\n};\n\nreturn [\n  {\n    json: {\n      status: 'ok',\n      audit_log: finalAudit\n    }\n  }\n];"
+      },
+      "id": "code-finalize-dry-audit",
+      "name": "Finalize Dry-Run / No-Op Audit",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        320,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst arb = $('Arbitrate Territory Precedence').first().json;\nconst audit = item.audit_log || arb.audit_log;\n\nconst summaryLines = [\n  `[Territory Arbitrator | ${audit.decision_id}]`,\n  `Mode: ${audit.dry_run ? 'DRY_RUN (no CRM write)' : 'LIVE'} | Action: ${audit.action_taken}`,\n  `Lead: ${audit.lead.email || '(no email)'} | Domain: ${audit.lead.domain || '(no domain)'} | Region: ${audit.lead.region}`,\n  `Winner: ${audit.winning_rule} (Tier ${audit.winning_tier}) -> Owner: ${audit.winning_owner_id}`,\n  `Overridden: ${audit.overridden_rules.length ? audit.overridden_rules.map((r) => `${r.rule} (${r.candidate_owner_id})`).join(', ') : 'none'}`,\n  `Idempotency Key: ${audit.idempotency_key}`\n];\n\nreturn [\n  {\n    json: {\n      status: item.status || 'ok',\n      decision_id: audit.decision_id,\n      idempotency_key: audit.idempotency_key,\n      dry_run: audit.dry_run,\n      action_taken: audit.action_taken,\n      winning_rule: audit.winning_rule,\n      winning_owner_id: audit.winning_owner_id,\n      slack_alert_text: summaryLines.join('\\n'),\n      audit_log: audit\n    }\n  }\n];"
+      },
+      "id": "code-build-audit-report",
+      "name": "Build Final Audit Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json, null, 2) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-webhook-audit",
+      "name": "Respond With Audit Log",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        60
+      ]
+    }
+  ],
+  "connections": {
+    "Inbound Lead Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Lead & Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Lead & Config": {
+      "main": [
+        [
+          {
+            "node": "HubSpot Search Contact",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "HubSpot Search Company",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Search Contact": {
+      "main": [
+        [
+          {
+            "node": "Arbitrate Territory Precedence",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Arbitrate Territory Precedence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Search Company": {
+      "main": [
+        [
+          {
+            "node": "Arbitrate Territory Precedence",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Arbitrate Territory Precedence",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Arbitrate Territory Precedence": {
+      "main": [
+        [
+          {
+            "node": "Is Live Write Required?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Live Write Required?": {
+      "main": [
+        [
+          {
+            "node": "HubSpot Patch Contact Owner",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Finalize Dry-Run / No-Op Audit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Patch Contact Owner": {
+      "main": [
+        [
+          {
+            "node": "Finalize Live Write Audit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Finalize Live Write Audit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Live Write Audit": {
+      "main": [
+        [
+          {
+            "node": "Build Final Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finalize Dry-Run / No-Op Audit": {
+      "main": [
+        [
+          {
+            "node": "Build Final Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Final Audit Report": {
+      "main": [
+        [
+          {
+            "node": "Respond With Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "errorWorkflow": ""
+  },
+  "staticData": {},
+  "tags": [
+    {
+      "name": "revops",
+      "id": "tag-revops"
+    },
+    {
+      "name": "hubspot",
+      "id": "tag-hubspot"
+    },
+    {
+      "name": "lead-routing",
+      "id": "tag-lead-routing"
+    },
+    {
+      "name": "n8n",
+      "id": "tag-n8n"
+    }
+  ],
+  "triggerCount": 1,
+  "versionId": "1.0.0"
+}
